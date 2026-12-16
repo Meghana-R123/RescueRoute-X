@@ -49,8 +49,12 @@ Calculated road-network distance: 1.634 km.
 The coordinates were snapped to their nearest road-network nodes before calculating the shortest path using NetworkX Dijkstra and edge lengths in metres.
 
 ### Limitations
-- The test covers only a small central Bengaluru region.
-- The complete Bengaluru road network has not yet been downloaded.
-- Travel-time estimation currently uses a constant average speed.
-- Snap distance from the original coordinates is not included in the reported road distance.
+- The initial OSMnx validation covers only a small central Bengaluru region.
+- A complete, citywide Bengaluru road-network deployment has not yet been validated.
+- Road-class operating speeds are provisional assumptions, not measured ambulance speeds.
+- Hourly congestion factors are simulation assumptions, not calibrated using observed Bengaluru traffic data.
+- The current hourly model applies one selected time-period factor to the entire route; it is not continuously time-dependent.
+- No live traffic feed is currently integrated.
+- OSM maximum-speed tags represent legal limits, not observed driving speeds.
+- Snap distance from original coordinates is not included in reported road distances.
 - This is a technical validation, not a real-world ambulance performance evaluation or research benchmark.
