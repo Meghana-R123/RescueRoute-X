@@ -26,3 +26,6 @@ data/simulated/*.json
 .idea/
 .DS_Store
 Thumbs.db
+
+# OSMnx HTTP cache
+cache/
