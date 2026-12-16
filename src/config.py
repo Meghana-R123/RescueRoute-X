@@ -56,6 +56,7 @@ class ProjectConfig:
     raw_data_dir: Path = PROJECT_ROOT / "data" / "raw"
     processed_data_dir: Path = PROJECT_ROOT / "data" / "processed"
     simulated_data_dir: Path = PROJECT_ROOT / "data" / "simulated"
+    default_road_network_path: Path = PROJECT_ROOT / "data" / "raw" / "bengaluru_drive.graphml"
     research_dir: Path = PROJECT_ROOT / "research"
 
 

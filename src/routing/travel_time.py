@@ -1,35 +1,15 @@
-"""Travel-time estimation interfaces and baseline estimators.
+"""Travel-time estimation interfaces and road-network / baseline estimators.
 
 Designed around local road-network graphs (NetworkX/OSMnx) and statistical or
 ML speed models rather than external proprietary routing APIs.
 """
 
 from abc import ABC, abstractmethod
-import math
 from typing import Optional
 
 from src.data.road_network import BengaluruRoadNetwork
 from src.exceptions import DataValidationError, RoadNetworkError
-from src.models import validate_coordinates
-
-
-def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Compute great-circle distance in kilometers between two WGS84 points."""
-    validate_coordinates(lat1, lon1)
-    validate_coordinates(lat2, lon2)
-
-    earth_radius_km = 6371.0
-    phi1 = math.radians(lat1)
-    phi2 = math.radians(lat2)
-    d_phi = math.radians(lat2 - lat1)
-    d_lambda = math.radians(lon2 - lon1)
-
-    a = (
-        math.sin(d_phi / 2.0) ** 2
-        + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2.0) ** 2
-    )
-    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
-    return earth_radius_km * c
+from src.geo import haversine_km
 
 
 class TravelTimeEstimator(ABC):
@@ -47,10 +27,10 @@ class TravelTimeEstimator(ABC):
 
 
 class HaversineTravelTimeEstimator(TravelTimeEstimator):
-    """Simple baseline estimator using great-circle distance and assumed speed.
+    """Fallback/baseline estimator using great-circle distance and assumed speed.
 
-    Intended strictly as a baseline reference and architectural placeholder before
-    graph shortest-path and congestion-aware ML models are integrated.
+    Intended strictly as a fallback or baseline reference, not as a substitute
+    for shortest-path road-network distance calculations.
     """
 
     def __init__(
@@ -78,18 +58,19 @@ class HaversineTravelTimeEstimator(TravelTimeEstimator):
 
 
 class RoadNetworkTravelTimeEstimator(TravelTimeEstimator):
-    """Placeholder interface for graph-based / ML-assisted travel-time estimation."""
+    """Travel-time estimator backed by NetworkX shortest-path road distances."""
 
     def __init__(
         self,
         road_network: BengaluruRoadNetwork,
-        fallback_speed_kmh: float = 25.0,
+        average_speed_kmh: float = 25.0,
     ) -> None:
         if road_network.graph is None:
             raise RoadNetworkError("Road network graph must be loaded before estimation.")
+        if average_speed_kmh <= 0:
+            raise DataValidationError("average_speed_kmh must be positive.")
         self.road_network = road_network
-        self.fallback_speed_kmh = fallback_speed_kmh
-        self._fallback = HaversineTravelTimeEstimator(average_speed_kmh=fallback_speed_kmh)
+        self.average_speed_kmh = average_speed_kmh
 
     def estimate_minutes(
         self,
@@ -99,10 +80,19 @@ class RoadNetworkTravelTimeEstimator(TravelTimeEstimator):
         dest_lon: float,
         time_of_day_hour: Optional[int] = None,
     ) -> float:
-        """Estimate travel time on the road graph.
+        """Estimate travel time in minutes from Dijkstra road distance and assumed speed.
 
-        TODO: Replace baseline fallback with shortest-path routing over weighted
-        road-network edges and trained congestion-aware travel-time predictors.
+        Raises RoadNetworkError when no directed path exists between snapped nodes.
         """
-        _ = time_of_day_hour
-        return self._fallback.estimate_minutes(origin_lat, origin_lon, dest_lat, dest_lon)
+        if time_of_day_hour is not None and not (0 <= time_of_day_hour <= 23):
+            raise DataValidationError(
+                f"time_of_day_hour must be in [0, 23], got {time_of_day_hour}."
+            )
+
+        distance_km = self.road_network.shortest_path_distance_km(
+            origin_lat=origin_lat,
+            origin_lon=origin_lon,
+            dest_lat=dest_lat,
+            dest_lon=dest_lon,
+        )
+        return (distance_km / self.average_speed_kmh) * 60.0
