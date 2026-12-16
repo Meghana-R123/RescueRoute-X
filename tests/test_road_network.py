@@ -150,6 +150,74 @@ class TestRoadNetworkPersistenceAndCaching(unittest.TestCase):
                 net.save_graphml(graphml_path)
             self.assertEqual(graphml_path.read_text(encoding="utf-8"), "existing-sentinel")
 
+    def test_from_graphml_supports_networkx_generated_graphml_fallback(self) -> None:
+        nx_graph = nx.MultiDiGraph(crs="EPSG:4326", is_simulated=True, city="Bengaluru")
+        nx_graph.add_node("A", y=12.9700, x=77.5900)
+        nx_graph.add_node("B", y=12.9750, x=77.5950)
+        # Parallel directed edges between A and B with distinct attributes.
+        nx_graph.add_edge("A", "B", key=0, length=450.0, highway="primary")
+        nx_graph.add_edge("A", "B", key=1, length=700.0, highway="service")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            graphml_path = Path(tmp_dir) / "networkx_graph.graphml"
+            nx.write_graphml(nx_graph, graphml_path)
+
+            with (
+                patch("osmnx.load_graphml", wraps=ox.load_graphml) as mock_ox_load,
+                patch("networkx.read_graphml", wraps=nx.read_graphml) as mock_nx_read,
+            ):
+                loaded = BengaluruRoadNetwork.from_graphml(graphml_path)
+
+            self.assertGreaterEqual(mock_ox_load.call_count, 1)
+            self.assertEqual(mock_nx_read.call_args.kwargs.get("force_multigraph"), True)
+            self.assertTrue(loaded.is_simulated)
+            self.assertEqual(loaded.source, "graphml:networkx_graph.graphml")
+            assert loaded.graph is not None
+            self.assertEqual(loaded.graph.graph.get("crs"), "EPSG:4326")
+            self.assertEqual(loaded.graph.graph.get("city"), "Bengaluru")
+            self.assertEqual(loaded.summary().node_count, 2)
+            self.assertEqual(loaded.summary().edge_count, 2)
+            self.assertEqual(loaded.graph.nodes["A"]["y"], 12.9700)
+            self.assertEqual(loaded.graph.nodes["A"]["x"], 77.5900)
+            self.assertEqual(loaded.graph.get_edge_data("A", "B")[0]["highway"], "primary")
+            self.assertEqual(loaded.graph.get_edge_data("A", "B")[1]["highway"], "service")
+            self.assertAlmostEqual(
+                loaded.shortest_path_distance_m(12.9700, 77.5900, 12.9750, 77.5950),
+                450.0,
+                places=3,
+            )
+            # Directedness preserved: reverse B -> A has no path.
+            with self.assertRaises(RoadNetworkError):
+                loaded.shortest_path_distance_m(12.9750, 77.5950, 12.9700, 77.5900)
+
+    def test_from_graphml_rejects_invalid_networkx_fallback_graphs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # 1. Negative edge length in NetworkX GraphML
+            bad_len_graph = nx.MultiDiGraph(crs="EPSG:4326")
+            bad_len_graph.add_node("A", y=12.97, x=77.59)
+            bad_len_graph.add_node("B", y=12.98, x=77.60)
+            bad_len_graph.add_edge("A", "B", length=-25.0)
+            bad_len_path = Path(tmp_dir) / "bad_len.graphml"
+            nx.write_graphml(bad_len_graph, bad_len_path)
+            with self.assertRaises(RoadNetworkError):
+                BengaluruRoadNetwork.from_graphml(bad_len_path)
+
+            # 2. Undirected MultiGraph in NetworkX GraphML
+            undirected_graph = nx.MultiGraph(crs="EPSG:4326")
+            undirected_graph.add_node("A", y=12.97, x=77.59)
+            undirected_graph.add_node("B", y=12.98, x=77.60)
+            undirected_graph.add_edge("A", "B", length=100.0)
+            undirected_path = Path(tmp_dir) / "undirected.graphml"
+            nx.write_graphml(undirected_graph, undirected_path)
+            with self.assertRaises(RoadNetworkError):
+                BengaluruRoadNetwork.from_graphml(undirected_path)
+
+            # 3. Corrupted GraphML XML
+            corrupt_path = Path(tmp_dir) / "corrupt.graphml"
+            corrupt_path.write_text("<not-valid-graphml", encoding="utf-8")
+            with self.assertRaises(RoadNetworkError):
+                BengaluruRoadNetwork.from_graphml(corrupt_path)
+
 
 class TestTileMergingRoadNetwork(unittest.TestCase):
     """Test reusable geographic tile downloading, merging, simplification, and errors."""

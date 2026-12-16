@@ -173,9 +173,22 @@ class BengaluruRoadNetwork:
             ) from exc
         return file_path
 
+    @staticmethod
+    def _normalize_fallback_graph(graph: nx.MultiDiGraph) -> None:
+        """Convert valid string-encoded numeric coordinates/lengths on fallback graphs."""
+        if not isinstance(graph, nx.MultiDiGraph):
+            return
+        for _, data in graph.nodes(data=True):
+            for coord_key in ("y", "x"):
+                if coord_key in data and isinstance(data[coord_key], str) and _is_valid_number(data[coord_key]):
+                    data[coord_key] = float(data[coord_key])
+        for _, _, _, data in graph.edges(keys=True, data=True):
+            if "length" in data and isinstance(data["length"], str) and _is_valid_number(data["length"]):
+                data["length"] = float(data["length"])
+
     @classmethod
     def from_graphml(cls, path: Union[str, Path]) -> "BengaluruRoadNetwork":
-        """Load a cached OSMnx-compatible GraphML road network from disk."""
+        """Load an OSMnx-generated or NetworkX-generated GraphML road network."""
         file_path = Path(path)
         if not file_path.exists():
             raise RoadNetworkError(f"Road network GraphML file not found: {file_path}")
@@ -186,6 +199,9 @@ class BengaluruRoadNetwork:
             raise RoadNetworkError("osmnx is required to load GraphML road networks.") from exc
 
         graph_dtypes = {"is_simulated": _parse_bool_flag}
+        graph: Optional[nx.MultiDiGraph] = None
+        osmnx_attr_error: Optional[Exception] = None
+
         try:
             graph = ox.load_graphml(filepath=file_path, graph_dtypes=graph_dtypes)
         except ValueError:
@@ -195,15 +211,30 @@ class BengaluruRoadNetwork:
                     node_dtypes={"osmid": str},
                     graph_dtypes=graph_dtypes,
                 )
-            except Exception as exc:
+            except (AttributeError, TypeError, ValueError, KeyError) as retry_exc:
+                osmnx_attr_error = retry_exc
+            except Exception as retry_exc:
                 raise RoadNetworkError(
-                    f"Failed to load GraphML road network from {file_path}: {exc}"
-                ) from exc
+                    f"Failed to load GraphML road network from {file_path}: {retry_exc}"
+                ) from retry_exc
+        except (AttributeError, TypeError, KeyError) as exc:
+            osmnx_attr_error = exc
         except Exception as exc:
             raise RoadNetworkError(
                 f"Failed to load GraphML road network from {file_path}: {exc}"
             ) from exc
 
+        if graph is None:
+            try:
+                graph = nx.read_graphml(file_path, force_multigraph=True)
+            except Exception as exc:
+                raise RoadNetworkError(
+                    f"Failed to load GraphML road network from {file_path} "
+                    f"(OSMnx error: {osmnx_attr_error}; NetworkX error: {exc})"
+                ) from exc
+            cls._normalize_fallback_graph(graph)
+
+        cls.validate_graph(graph)
         is_simulated = _parse_bool_flag(graph.graph.get("is_simulated"), default=False)
         return cls(
             graph=graph,
