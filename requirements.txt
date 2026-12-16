@@ -1,0 +1,14 @@
+streamlit
+pandas
+numpy
+scikit-learn
+xgboost
+networkx
+osmnx
+geopandas
+ortools
+plotly
+folium
+streamlit-folium
+requests
+python-dotenv

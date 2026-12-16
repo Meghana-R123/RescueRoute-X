@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Environment variables
+.env
+
+# Large cached spatial/graph artifacts
+data/raw/*.graphml
+data/raw/*.osm
+data/raw/*.pbf
+data/processed/*.graphml
+data/simulated/*.csv
+data/simulated/*.json
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
