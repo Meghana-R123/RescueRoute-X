@@ -3,11 +3,12 @@
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import networkx as nx
+import osmnx as ox
 
-from src.config import BoundingBox
+from src.config import BENGALURU_BBOX, BoundingBox
 from src.data.road_network import BengaluruRoadNetwork
 from src.exceptions import DataValidationError, RoadNetworkError
 from src.geo import haversine_m
@@ -139,6 +140,202 @@ class TestRoadNetworkPersistenceAndCaching(unittest.TestCase):
                 mock_fetch.assert_called_once()
                 self.assertEqual(second.summary().node_count, 4)
                 self.assertFalse(second.is_simulated)
+
+    def test_save_graphml_refuses_to_overwrite_existing_file(self) -> None:
+        net = BengaluruRoadNetwork.build_synthetic_grid(rows=2, cols=2)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            graphml_path = Path(tmp_dir) / "existing.graphml"
+            graphml_path.write_text("existing-sentinel", encoding="utf-8")
+            with self.assertRaises(RoadNetworkError):
+                net.save_graphml(graphml_path)
+            self.assertEqual(graphml_path.read_text(encoding="utf-8"), "existing-sentinel")
+
+
+class TestTileMergingRoadNetwork(unittest.TestCase):
+    """Test reusable geographic tile downloading, merging, simplification, and errors."""
+
+    def test_bounding_box_split_into_tiles(self) -> None:
+        tiles = BENGALURU_BBOX.split_into_tiles(rows=2, cols=2)
+        self.assertEqual(len(tiles), 4)
+        self.assertAlmostEqual(min(t.south for t in tiles), BENGALURU_BBOX.south)
+        self.assertAlmostEqual(max(t.north for t in tiles), BENGALURU_BBOX.north)
+        self.assertAlmostEqual(min(t.west for t in tiles), BENGALURU_BBOX.west)
+        self.assertAlmostEqual(max(t.east for t in tiles), BENGALURU_BBOX.east)
+
+        with self.assertRaises(DataValidationError):
+            BENGALURU_BBOX.split_into_tiles(rows=0, cols=2)
+        with self.assertRaises(DataValidationError):
+            BENGALURU_BBOX.split_into_tiles(rows=True, cols=2)  # type: ignore[arg-type]
+        with self.assertRaises(DataValidationError):
+            BENGALURU_BBOX.split_into_tiles(rows=2, cols=False)  # type: ignore[arg-type]
+        with self.assertRaises(DataValidationError):
+            BENGALURU_BBOX.split_into_tiles(rows=1.5, cols=2)  # type: ignore[arg-type]
+        with self.assertRaises(DataValidationError):
+            BENGALURU_BBOX.split_into_tiles(rows=2, cols=2.0)  # type: ignore[arg-type]
+        with self.assertRaises(DataValidationError):
+            BENGALURU_BBOX.split_into_tiles(rows=2, cols=2, overlap_deg=-0.01)
+        with self.assertRaises(DataValidationError):
+            BENGALURU_BBOX.split_into_tiles(rows=2, cols=2, overlap_deg=float("nan"))
+        with self.assertRaises(DataValidationError):
+            BENGALURU_BBOX.split_into_tiles(rows=2, cols=2, overlap_deg=float("inf"))
+        with self.assertRaises(DataValidationError):
+            BENGALURU_BBOX.split_into_tiles(rows=2, cols=2, overlap_deg=True)  # type: ignore[arg-type]
+
+    def test_fetch_from_tiles_merges_duplicate_nodes_and_simplifies_once(self) -> None:
+        tile1 = BoundingBox(north=12.975, south=12.968, east=77.593, west=77.588)
+        tile2 = BoundingBox(north=12.978, south=12.970, east=77.598, west=77.591)
+
+        g1 = nx.MultiDiGraph(crs="EPSG:4326")
+        g1.add_node(10, osmid=10, y=12.970, x=77.590)
+        g1.add_node(20, osmid=20, y=12.971, x=77.591)
+        g1.add_node(30, osmid=30, y=12.972, x=77.592)
+        g1.add_edge(10, 20, key=0, osmid=101, length=200.0)
+        g1.add_edge(20, 30, key=0, osmid=101, length=250.0)
+
+        # Tile 2 overlaps on nodes 20 & 30 and directed edge (20, 30, 0), plus continues to 50 and 60.
+        g2 = nx.MultiDiGraph(crs="EPSG:4326")
+        g2.add_node(20, osmid=20, y=12.971, x=77.591)
+        g2.add_node(30, osmid=30, y=12.972, x=77.592)
+        g2.add_node(40, osmid=40, y=12.973, x=77.593)
+        g2.add_node(50, osmid=50, y=12.974, x=77.594)
+        g2.add_node(60, osmid=60, y=12.972, x=77.595)
+        g2.add_edge(20, 30, key=0, osmid=101, length=250.0)
+        g2.add_edge(30, 40, key=0, osmid=102, length=300.0)
+        g2.add_edge(40, 50, key=0, osmid=102, length=350.0)
+        g2.add_edge(30, 60, key=0, osmid=103, length=400.0)
+
+        with (
+            patch("osmnx.graph_from_bbox", side_effect=[g1, g2]) as mock_fetch,
+            patch(
+                "osmnx.simplification.simplify_graph",
+                wraps=ox.simplification.simplify_graph,
+            ) as mock_simplify,
+        ):
+            merged = BengaluruRoadNetwork.fetch_from_tiles([tile1, tile2])
+
+        self.assertEqual(
+            mock_fetch.call_args_list,
+            [
+                call(
+                    bbox=(tile1.west, tile1.south, tile1.east, tile1.north),
+                    network_type="drive",
+                    simplify=False,
+                    retain_all=True,
+                ),
+                call(
+                    bbox=(tile2.west, tile2.south, tile2.east, tile2.north),
+                    network_type="drive",
+                    simplify=False,
+                    retain_all=True,
+                ),
+            ],
+        )
+        mock_simplify.assert_called_once()
+        self.assertFalse(merged.is_simulated)
+        self.assertTrue(merged.source.startswith("osm_tiles:2:"))
+
+        # Interstitial nodes 20 and 40 are simplified away; endpoints {10, 30, 50, 60} remain.
+        self.assertEqual(merged.summary().node_count, 4)
+        self.assertEqual(merged.summary().edge_count, 3)
+        self.assertAlmostEqual(
+            merged.shortest_path_distance_m(12.970, 77.590, 12.974, 77.594),
+            1100.0,
+            places=3,
+        )
+        # Directionality preserved: reverse 50 -> 10 has no directed path.
+        with self.assertRaises(RoadNetworkError):
+            merged.shortest_path_distance_m(12.974, 77.594, 12.970, 77.590)
+
+    def test_fetch_from_tiles_fails_clearly_on_tile_download_error(self) -> None:
+        tiles = BENGALURU_BBOX.split_into_tiles(rows=1, cols=2)
+        g1 = _build_directed_test_graph()
+
+        with patch(
+            "osmnx.graph_from_bbox",
+            side_effect=[g1, RuntimeError("Overpass timeout")],
+        ):
+            with self.assertRaises(RoadNetworkError) as ctx:
+                BengaluruRoadNetwork.fetch_from_tiles(tiles)
+
+        self.assertIn("tile 2/2", str(ctx.exception))
+
+    def test_fetch_from_tiles_validates_inputs_and_merged_graph(self) -> None:
+        with self.assertRaises(RoadNetworkError):
+            BengaluruRoadNetwork.fetch_from_tiles([])
+
+        bad_tile = BoundingBox(north=12.90, south=13.00, east=77.60, west=77.50)
+        with patch("osmnx.graph_from_bbox") as mock_fetch:
+            with self.assertRaises(RoadNetworkError):
+                BengaluruRoadNetwork.fetch_from_tiles([bad_tile])
+            mock_fetch.assert_not_called()
+
+        # Invalid edge length in downloaded tile must be rejected by validate_graph.
+        tile = BoundingBox(north=12.98, south=12.96, east=77.60, west=77.58)
+        invalid_graph = nx.MultiDiGraph(crs="EPSG:4326")
+        invalid_graph.add_node(1, osmid=1, y=12.97, x=77.59)
+        invalid_graph.add_node(2, osmid=2, y=12.98, x=77.60)
+        invalid_graph.add_edge(1, 2, key=0, length=-5.0)
+
+        with patch("osmnx.graph_from_bbox", return_value=invalid_graph):
+            with self.assertRaises(RoadNetworkError):
+                BengaluruRoadNetwork.fetch_from_tiles([tile], simplify_merged=False)
+
+    def test_fetch_from_tiles_validates_each_tile_before_merge_with_tile_number(self) -> None:
+        tiles = BENGALURU_BBOX.split_into_tiles(rows=1, cols=2)
+        g1 = _build_directed_test_graph()
+        g2_bad = nx.MultiDiGraph(crs="EPSG:4326")
+        g2_bad.add_node(1, osmid=1, y=12.97, x=77.59)
+        g2_bad.add_node(2, osmid=2, y=12.98, x=77.60)
+        g2_bad.add_edge(1, 2, key=0, length=-1.0)
+
+        with (
+            patch("osmnx.graph_from_bbox", side_effect=[g1, g2_bad]),
+            patch("networkx.compose") as mock_compose,
+        ):
+            with self.assertRaises(RoadNetworkError) as ctx:
+                BengaluruRoadNetwork.fetch_from_tiles(tiles, simplify_merged=False)
+            mock_compose.assert_not_called()
+
+        self.assertIn("tile 2/2", str(ctx.exception))
+
+    def test_fetch_from_tiles_enforces_crs_and_non_simulated_metadata(self) -> None:
+        tiles = BENGALURU_BBOX.split_into_tiles(rows=1, cols=2)
+        g1 = _build_directed_test_graph()
+        g1.graph["crs"] = "epsg:4326"
+        g1.graph["is_simulated"] = True
+
+        g2 = _build_directed_test_graph()
+        g2.graph.pop("crs", None)
+        g2.graph["is_simulated"] = True
+
+        with patch("osmnx.graph_from_bbox", side_effect=[g1, g2]):
+            merged = BengaluruRoadNetwork.fetch_from_tiles(tiles, simplify_merged=False)
+
+        assert merged.graph is not None
+        self.assertEqual(merged.graph.graph["crs"], "EPSG:4326")
+        self.assertFalse(merged.is_simulated)
+        self.assertFalse(merged.graph.graph["is_simulated"])
+
+        g_projected = _build_directed_test_graph()
+        g_projected.graph["crs"] = "EPSG:32643"
+        with patch("osmnx.graph_from_bbox", return_value=g_projected):
+            with self.assertRaises(RoadNetworkError):
+                BengaluruRoadNetwork.fetch_from_tiles([tiles[0]], simplify_merged=False)
+
+    def test_fetch_from_tiles_wraps_final_validation_error_in_road_network_error(self) -> None:
+        tile = BENGALURU_BBOX.split_into_tiles(rows=1, cols=1)[0]
+        g1 = _build_directed_test_graph()
+
+        with (
+            patch("osmnx.graph_from_bbox", return_value=g1),
+            patch.object(
+                BengaluruRoadNetwork,
+                "validate_graph",
+                side_effect=[None, RuntimeError("unexpected validation error")],
+            ),
+        ):
+            with self.assertRaises(RoadNetworkError):
+                BengaluruRoadNetwork.fetch_from_tiles([tile], simplify_merged=False)
 
 
 class TestSnappingDijkstraAndTravelTime(unittest.TestCase):

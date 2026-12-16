@@ -7,7 +7,7 @@ graph substrate for travel-time modeling and optimization.
 from dataclasses import dataclass
 import math
 from pathlib import Path
-from typing import Any, Dict, Hashable, List, Optional, Tuple, Union
+from typing import Any, Dict, Hashable, List, Optional, Sequence, Tuple, Union
 
 import networkx as nx
 import numpy as np
@@ -41,6 +41,21 @@ def _parse_bool_flag(value: Any, default: bool = False) -> bool:
         if lowered == "false":
             return False
     return default
+
+
+def _is_epsg4326_compatible(crs: Any) -> bool:
+    """Return True if crs is None/unspecified or represents WGS84 (EPSG:4326)."""
+    if crs is None:
+        return True
+    normalized = str(crs).strip().upper()
+    if normalized in {"EPSG:4326", "WGS84", "WGS 84", "OGC:CRS84", "CRS84"}:
+        return True
+    try:
+        from pyproj import CRS
+
+        return CRS.from_user_input(crs).to_epsg() == 4326
+    except Exception:
+        return False
 
 
 @dataclass(frozen=True)
@@ -134,15 +149,20 @@ class BengaluruRoadNetwork:
             self._ball_tree = BallTree(coords_rad, metric="haversine")
         return self._node_ids, self._ball_tree
 
-    def save_graphml(self, path: Union[str, Path]) -> Path:
+    def save_graphml(self, path: Union[str, Path], overwrite: bool = False) -> Path:
         """Persist the road network in OSMnx-compatible GraphML format."""
         graph = self._ensure_graph_loaded()
+        file_path = Path(path)
+        if file_path.exists() and not overwrite:
+            raise RoadNetworkError(
+                f"Refusing to overwrite existing GraphML file: {file_path}"
+            )
+
         try:
             import osmnx as ox
         except ImportError as exc:
             raise RoadNetworkError("osmnx is required to save GraphML road networks.") from exc
 
-        file_path = Path(path)
         try:
             graph_to_save = graph.copy()
             graph_to_save.graph["is_simulated"] = self.is_simulated
@@ -191,6 +211,35 @@ class BengaluruRoadNetwork:
             is_simulated=is_simulated,
         )
 
+    @staticmethod
+    def _download_bbox_graph(
+        bbox: BoundingBox,
+        network_type: str = "drive",
+        simplify: bool = True,
+        retain_all: bool = True,
+    ) -> nx.MultiDiGraph:
+        """Download a single OSMnx 2.x bounding-box graph."""
+        if bbox.south >= bbox.north or bbox.west >= bbox.east:
+            raise RoadNetworkError(f"Invalid bounding box bounds: {bbox}")
+
+        try:
+            import osmnx as ox
+        except ImportError as exc:
+            raise RoadNetworkError("osmnx is required to fetch OpenStreetMap data.") from exc
+
+        try:
+            # OSMnx 2.x expects bbox as (left, bottom, right, top) == (west, south, east, north).
+            return ox.graph_from_bbox(
+                bbox=(bbox.west, bbox.south, bbox.east, bbox.north),
+                network_type=network_type,
+                simplify=simplify,
+                retain_all=retain_all,
+            )
+        except Exception as exc:
+            raise RoadNetworkError(
+                f"Failed to fetch OSM road network for bbox {bbox}: {exc}"
+            ) from exc
+
     @classmethod
     def fetch_from_bbox(
         cls,
@@ -204,30 +253,122 @@ class BengaluruRoadNetwork:
         Defaults to retain_all=True so the original directed road graph is preserved
         without discarding disconnected components automatically.
         """
-        if bbox.south >= bbox.north or bbox.west >= bbox.east:
-            raise RoadNetworkError(f"Invalid bounding box bounds: {bbox}")
+        graph = cls._download_bbox_graph(
+            bbox=bbox,
+            network_type=network_type,
+            simplify=simplify,
+            retain_all=retain_all,
+        )
+        return cls(
+            graph=graph,
+            source=f"osm_bbox:{bbox.west},{bbox.south},{bbox.east},{bbox.north}",
+            is_simulated=False,
+        )
+
+    @classmethod
+    def fetch_from_tiles(
+        cls,
+        tiles: Sequence[BoundingBox],
+        network_type: str = "drive",
+        retain_all: bool = True,
+        simplify_merged: bool = True,
+    ) -> "BengaluruRoadNetwork":
+        """Download unsimplified road tiles via OSMnx 2.x, merge with nx.compose, and simplify once.
+
+        All tiles are downloaded with simplify=False and retain_all=True (by default),
+        composed together preserving OSM node IDs and directed edges, and simplified
+        once after merging. Any individual tile failure raises RoadNetworkError without
+        returning an incomplete graph.
+        """
+        tile_list = list(tiles)
+        if not tile_list:
+            raise RoadNetworkError("At least one BoundingBox tile is required.")
+
+        for idx, tile in enumerate(tile_list):
+            if not isinstance(tile, BoundingBox):
+                raise RoadNetworkError(
+                    f"Tile at index {idx} must be a BoundingBox, got {type(tile).__name__}."
+                )
+            if tile.south >= tile.north or tile.west >= tile.east:
+                raise RoadNetworkError(
+                    f"Invalid bounding box at tile index {idx}: {tile}"
+                )
 
         try:
             import osmnx as ox
         except ImportError as exc:
             raise RoadNetworkError("osmnx is required to fetch OpenStreetMap data.") from exc
 
-        try:
-            # OSMnx 2.x expects bbox as (left, bottom, right, top) == (west, south, east, north).
-            graph = ox.graph_from_bbox(
-                bbox=(bbox.west, bbox.south, bbox.east, bbox.north),
-                network_type=network_type,
-                simplify=simplify,
-                retain_all=retain_all,
+        tile_graphs: List[nx.MultiDiGraph] = []
+        for idx, tile in enumerate(tile_list):
+            try:
+                tile_graph = cls._download_bbox_graph(
+                    bbox=tile,
+                    network_type=network_type,
+                    simplify=False,
+                    retain_all=retain_all,
+                )
+                if not isinstance(tile_graph, nx.MultiDiGraph):
+                    raise RoadNetworkError(
+                        f"Expected nx.MultiDiGraph for tile {idx + 1}, got {type(tile_graph).__name__}."
+                    )
+                if tile_graph.number_of_nodes() == 0:
+                    raise RoadNetworkError(f"Tile {idx + 1} returned an empty graph.")
+                cls.validate_graph(tile_graph)
+                tile_crs = tile_graph.graph.get("crs")
+                if not _is_epsg4326_compatible(tile_crs):
+                    raise RoadNetworkError(
+                        f"Incompatible CRS {tile_crs!r} on tile {idx + 1}; expected EPSG:4326."
+                    )
+            except RoadNetworkError as exc:
+                raise RoadNetworkError(
+                    f"Tile download failed at tile {idx + 1}/{len(tile_list)} ({tile}): {exc}"
+                ) from exc
+            tile_graphs.append(tile_graph)
+
+        merged_graph = tile_graphs[0]
+        for tile_graph in tile_graphs[1:]:
+            merged_graph = nx.compose(merged_graph, tile_graph)
+
+        composed_crs = merged_graph.graph.get("crs")
+        if not _is_epsg4326_compatible(composed_crs):
+            raise RoadNetworkError(
+                f"Incompatible merged graph CRS {composed_crs!r}; expected EPSG:4326."
             )
+        merged_graph.graph["crs"] = "EPSG:4326"
+        merged_graph.graph["is_simulated"] = False
+
+        if simplify_merged:
+            try:
+                merged_graph = ox.simplification.simplify_graph(merged_graph)
+            except Exception as exc:
+                raise RoadNetworkError(
+                    f"Failed to simplify merged road network graph: {exc}"
+                ) from exc
+
+        merged_graph.graph["crs"] = "EPSG:4326"
+        merged_graph.graph["is_simulated"] = False
+
+        try:
+            cls.validate_graph(merged_graph)
+        except RoadNetworkError:
+            raise
         except Exception as exc:
             raise RoadNetworkError(
-                f"Failed to fetch OSM road network for bbox {bbox}: {exc}"
+                f"Merged road network validation failed: {exc}"
             ) from exc
 
+        min_west = min(t.west for t in tile_list)
+        min_south = min(t.south for t in tile_list)
+        max_east = max(t.east for t in tile_list)
+        max_north = max(t.north for t in tile_list)
+        source = (
+            f"osm_tiles:{len(tile_list)}:"
+            f"{min_west:.4f},{min_south:.4f},{max_east:.4f},{max_north:.4f}"
+        )
         return cls(
-            graph=graph,
-            source=f"osm_bbox:{bbox.west},{bbox.south},{bbox.east},{bbox.north}",
+            graph=merged_graph,
+            source=source,
             is_simulated=False,
         )
 
@@ -291,7 +432,7 @@ class BengaluruRoadNetwork:
             simplify=simplify,
             retain_all=retain_all,
         )
-        network.save_graphml(file_path)
+        network.save_graphml(file_path, overwrite=False)
         return network
 
     @classmethod
@@ -467,7 +608,7 @@ def download_bengaluru_road_network(
         simplify=True,
         retain_all=True,
     )
-    network.save_graphml(file_path)
+    network.save_graphml(file_path, overwrite=force)
     return network
 
 

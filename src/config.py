@@ -1,8 +1,11 @@
 """Central configuration for RescueRoute-X."""
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
-from typing import Tuple
+from typing import List, Tuple
+
+from src.exceptions import DataValidationError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -27,6 +30,45 @@ class BoundingBox:
     def contains(self, lat: float, lon: float) -> bool:
         """Return True if the coordinate falls inside the bounding box."""
         return self.south <= lat <= self.north and self.west <= lon <= self.east
+
+    def split_into_tiles(
+        self,
+        rows: int = 2,
+        cols: int = 2,
+        overlap_deg: float = 0.0,
+    ) -> List["BoundingBox"]:
+        """Split this bounding box into a grid of rows x cols sub-tiles."""
+        if isinstance(rows, bool) or not isinstance(rows, int) or rows < 1:
+            raise DataValidationError("rows must be a positive integer >= 1.")
+        if isinstance(cols, bool) or not isinstance(cols, int) or cols < 1:
+            raise DataValidationError("cols must be a positive integer >= 1.")
+        if (
+            isinstance(overlap_deg, bool)
+            or not isinstance(overlap_deg, (int, float))
+            or not math.isfinite(float(overlap_deg))
+            or float(overlap_deg) < 0.0
+        ):
+            raise DataValidationError(
+                "overlap_deg must be a finite non-negative number."
+            )
+        if self.south >= self.north or self.west >= self.east:
+            raise DataValidationError(f"Invalid bounding box bounds: {self}")
+
+        lat_step = (self.north - self.south) / rows
+        lon_step = (self.east - self.west) / cols
+        tiles: List[BoundingBox] = []
+
+        for r in range(rows):
+            south = max(self.south, self.south + r * lat_step - overlap_deg)
+            north_base = self.north if r == rows - 1 else self.south + (r + 1) * lat_step
+            north = min(self.north, north_base + overlap_deg)
+            for c in range(cols):
+                west = max(self.west, self.west + c * lon_step - overlap_deg)
+                east_base = self.east if c == cols - 1 else self.west + (c + 1) * lon_step
+                east = min(self.east, east_base + overlap_deg)
+                tiles.append(BoundingBox(north=north, south=south, east=east, west=west))
+
+        return tiles
 
 
 # Approximate metropolitan bounding box for Bengaluru, Karnataka, India.
